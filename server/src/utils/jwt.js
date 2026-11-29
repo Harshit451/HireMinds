@@ -100,6 +100,17 @@ function parseAndValidateExpiresIn(expiresInValue) {
 }
 
 /**
+ * Validates JWT authentication configuration (secret and expiration)
+ * without exposing or returning sensitive values.
+ *
+ * @throws {Error} Sanitized configuration error if JWT_SECRET or JWT_EXPIRES_IN is invalid.
+ */
+function validateAuthConfig() {
+  getValidatedSecret();
+  parseAndValidateExpiresIn(process.env.JWT_EXPIRES_IN);
+}
+
+/**
  * Validates a user ID and converts it to a standard 24-character hexadecimal string.
  *
  * @param {any} userId - A MongoDB ObjectId instance or 24-character hex string.
@@ -168,7 +179,7 @@ function verifyToken(token) {
     });
 
     // Verify required claims are present
-    if (!decoded.sub || !decoded.iat || !decoded.exp || !decoded.iss || !decoded.aud) {
+    if (!decoded.sub || decoded.iat === undefined || decoded.iat === null || decoded.exp === undefined || decoded.exp === null || !decoded.iss || !decoded.aud) {
       return null;
     }
 
@@ -177,7 +188,26 @@ function verifyToken(token) {
       return null;
     }
 
-    // Verify declared token lifetime does not exceed maximum allowable lifetime
+    // Verify iat and exp are finite integer numeric values
+    if (typeof decoded.iat !== 'number' || !Number.isInteger(decoded.iat)) {
+      return null;
+    }
+    if (typeof decoded.exp !== 'number' || !Number.isInteger(decoded.exp)) {
+      return null;
+    }
+
+    // Reject issued-at timestamps more than 60 seconds in the future (clock skew guard)
+    const currentTimestamp = Math.floor(Date.now() / 1000);
+    if (decoded.iat > currentTimestamp + 60) {
+      return null;
+    }
+
+    // Reject zero or negative token lifetimes (exp must be strictly greater than iat)
+    if (decoded.exp <= decoded.iat) {
+      return null;
+    }
+
+    // Verify declared token lifetime does not exceed maximum allowable lifetime (24 hours)
     if (decoded.exp - decoded.iat > MAX_EXPIRES_IN_SECONDS) {
       return null;
     }
@@ -199,6 +229,7 @@ function verifyToken(token) {
 module.exports = {
   generateToken,
   verifyToken,
+  validateAuthConfig,
   ISSUER,
   AUDIENCE,
   ALGORITHM,

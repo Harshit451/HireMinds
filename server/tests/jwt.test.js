@@ -2,7 +2,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const jwt = require('jsonwebtoken');
 const mongoose = require('mongoose');
-const { generateToken, verifyToken, ISSUER, AUDIENCE, ALGORITHM, MAX_EXPIRES_IN_SECONDS } = require('../src/utils/jwt');
+const { generateToken, verifyToken, validateAuthConfig, ISSUER, AUDIENCE, ALGORITHM, MAX_EXPIRES_IN_SECONDS } = require('../src/utils/jwt');
 
 // 64-character hexadecimal test secrets (32 bytes entropy)
 const VALID_TEST_SECRET = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
@@ -554,6 +554,103 @@ test('30. Token payload does not contain sensitive user information', () => {
   assert.strictEqual(decoded.name, undefined);
   assert.strictEqual(decoded.role, undefined);
   assert.strictEqual(decoded.company, undefined);
+
+  restoreEnv(origSecret, origExpiresIn);
+});
+
+test('31. Successful configuration validation passes with valid environment', () => {
+  const origSecret = process.env.JWT_SECRET;
+  const origExpiresIn = process.env.JWT_EXPIRES_IN;
+  setupEnv();
+
+  assert.doesNotThrow(() => validateAuthConfig());
+
+  restoreEnv(origSecret, origExpiresIn);
+});
+
+test('32. Configuration validation throws error when JWT_SECRET is missing or invalid', () => {
+  const origSecret = process.env.JWT_SECRET;
+  const origExpiresIn = process.env.JWT_EXPIRES_IN;
+
+  delete process.env.JWT_SECRET;
+  assert.throws(() => validateAuthConfig(), { message: /JWT_SECRET/ });
+
+  process.env.JWT_SECRET = 'short_or_invalid_secret';
+  assert.throws(() => validateAuthConfig(), { message: /JWT_SECRET/ });
+
+  restoreEnv(origSecret, origExpiresIn);
+});
+
+test('33. Token with non-integer timestamp claims is rejected', () => {
+  const origSecret = process.env.JWT_SECRET;
+  const origExpiresIn = process.env.JWT_EXPIRES_IN;
+  setupEnv();
+
+  const now = Math.floor(Date.now() / 1000);
+  const tokenFloatIat = jwt.sign(
+    { sub: VALID_OBJECT_ID, iat: now - 0.5, exp: now + 3600 },
+    VALID_TEST_SECRET,
+    { algorithm: ALGORITHM, issuer: ISSUER, audience: AUDIENCE }
+  );
+
+  assert.strictEqual(verifyToken(tokenFloatIat), null);
+  const fractionalExp = jwt.sign({ sub: VALID_OBJECT_ID, iat: now, exp: now + 3600.5 },
+    VALID_TEST_SECRET, { algorithm: ALGORITHM, issuer: ISSUER, audience: AUDIENCE });
+  assert.strictEqual(verifyToken(fractionalExp), null);
+
+  restoreEnv(origSecret, origExpiresIn);
+});
+
+test('34. Token with future issued-at timestamp (> 60s in future) is rejected', () => {
+  const origSecret = process.env.JWT_SECRET;
+  const origExpiresIn = process.env.JWT_EXPIRES_IN;
+  setupEnv();
+
+  const futureNow = Math.floor(Date.now() / 1000) + 120; // 2 minutes in future
+  const tokenFuture = jwt.sign(
+    { sub: VALID_OBJECT_ID, iat: futureNow, exp: futureNow + 3600 },
+    VALID_TEST_SECRET,
+    { algorithm: ALGORITHM, issuer: ISSUER, audience: AUDIENCE }
+  );
+
+  assert.strictEqual(verifyToken(tokenFuture), null);
+
+  restoreEnv(origSecret, origExpiresIn);
+});
+
+test('35. Token with zero or negative lifetime (exp <= iat) is rejected', () => {
+  const origSecret = process.env.JWT_SECRET;
+  const origExpiresIn = process.env.JWT_EXPIRES_IN;
+  setupEnv();
+
+  const now = Math.floor(Date.now() / 1000);
+  const tokenZeroLifetime = jwt.sign(
+    { sub: VALID_OBJECT_ID, iat: now + 30, exp: now + 30 },
+    VALID_TEST_SECRET,
+    { algorithm: ALGORITHM, issuer: ISSUER, audience: AUDIENCE }
+  );
+
+  assert.strictEqual(verifyToken(tokenZeroLifetime), null);
+  const negativeLifetime = jwt.sign({ sub: VALID_OBJECT_ID, iat: now + 30, exp: now + 20 },
+    VALID_TEST_SECRET, { algorithm: ALGORITHM, issuer: ISSUER, audience: AUDIENCE });
+  assert.strictEqual(verifyToken(negativeLifetime), null);
+
+  restoreEnv(origSecret, origExpiresIn);
+});
+
+test('36. Token with missing issued-at claim is rejected', () => {
+  const origSecret = process.env.JWT_SECRET;
+  const origExpiresIn = process.env.JWT_EXPIRES_IN;
+  setupEnv();
+
+  const now = Math.floor(Date.now() / 1000);
+  const tokenNoIat = jwt.sign(
+    { sub: VALID_OBJECT_ID, exp: now + 3600 },
+    VALID_TEST_SECRET,
+    { algorithm: ALGORITHM, issuer: ISSUER, audience: AUDIENCE, noTimestamp: true }
+  );
+
+  assert.strictEqual(verifyToken(tokenNoIat), null);
 
   restoreEnv(origSecret, origExpiresIn);
 });

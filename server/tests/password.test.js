@@ -192,3 +192,24 @@ test('20. Generated hashes satisfy the existing User model validation', async ()
 
   await assert.doesNotReject(async () => await user.validate());
 });
+
+test('21. Unexpected internal bcrypt execution failure propagates a sanitized error', async () => {
+  const bcrypt = require('bcryptjs');
+  const originalCompare = bcrypt.compare;
+  bcrypt.compare = async () => {
+    throw new Error('Internal worker thread execution failure');
+  };
+
+  try {
+    const validHash = '$2b$12$EixZaYVK1fsbw1ZfbX3OXePaWxn96p36WQoeG6Lruj3vjPGga31lW';
+    await assert.rejects(
+      async () => await comparePassword('ValidPassword123', validHash),
+      {
+        name: 'Error',
+        message: 'Password comparison failed due to an unexpected internal error',
+      }
+    );
+  } finally {
+    bcrypt.compare = originalCompare;
+  }
+});

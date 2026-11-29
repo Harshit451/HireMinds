@@ -8,6 +8,7 @@ const express = require('express');
 const cors = require('cors');
 const { connectDB } = require('./config/db');
 const healthRoutes = require('./routes/health');
+const authRoutes = require('./routes/auth');
 const { notFound, errorHandler } = require('./middleware/errorHandler');
 
 const app = express();
@@ -56,6 +57,7 @@ app.get('/', (req, res) => {
 
 // Mount API routes
 app.use('/api', healthRoutes);
+app.use('/api/auth', authRoutes);
 
 // Error handling middlewares
 app.use(notFound);

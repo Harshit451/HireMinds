@@ -76,7 +76,8 @@ async function hashPassword(password) {
  *
  * @param {string} password - The candidate plaintext password.
  * @param {string} passwordHash - The stored bcrypt hash to compare against.
- * @returns {Promise<boolean>} True if password matches, false otherwise.
+ * @returns {Promise<boolean>} True if password matches, false for mismatch or malformed credential input.
+ * @throws {Error} Sanitized error if an unexpected internal bcrypt execution failure occurs.
  */
 async function comparePassword(password, passwordHash) {
   // Reject invalid input types safely
@@ -109,8 +110,9 @@ async function comparePassword(password, passwordHash) {
   try {
     return await bcrypt.compare(password, passwordHash);
   } catch (err) {
-    // Return false for any unexpected internal comparison error
-    return false;
+    // Distinguish unexpected internal execution failures from ordinary credential mismatches.
+    // Propagate a sanitized error without exposing raw exception details, passwords, or hashes.
+    throw new Error('Password comparison failed due to an unexpected internal error');
   }
 }
 

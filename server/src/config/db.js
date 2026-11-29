@@ -48,7 +48,12 @@ async function connectDB() {
   });
 
   try {
-    await mongoose.connect(uri);
+    await mongoose.connect(uri, {
+      serverSelectionTimeoutMS: 5000,
+      connectTimeoutMS: 5000,
+      socketTimeoutMS: 10000,
+      bufferCommands: false,
+    });
     dbState = 'connected';
   } catch (err) {
     dbState = 'disconnected';
@@ -56,7 +61,27 @@ async function connectDB() {
   }
 }
 
+const READ_TIMEOUT_MS = 5000;
+
+function isDatabaseUnavailable(err) {
+  const driver = mongoose.mongo;
+  return err instanceof driver.MongoNetworkError ||
+    err instanceof driver.MongoServerSelectionError ||
+    err instanceof mongoose.Error.MongooseServerSelectionError ||
+    err instanceof driver.MongoOperationTimeoutError ||
+    err instanceof driver.MongoNotConnectedError ||
+    err instanceof driver.MongoTopologyClosedError ||
+    err instanceof driver.MongoClientClosedError ||
+    ['MongoWaitQueueTimeoutError', 'MongoPoolClearedError', 'MongoPoolClosedError'].includes(err?.name) ||
+    (err instanceof driver.MongoServerError && (
+      [50, 91, 189, 262, 10107, 11600, 11602, 13435, 13436].includes(err.code) ||
+      err.errInfo?.wtimeout === true
+    ));
+}
+
 module.exports = {
+  READ_TIMEOUT_MS,
+  isDatabaseUnavailable,
   connectDB,
   getDBStatus,
 };
