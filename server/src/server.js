@@ -13,6 +13,7 @@ const { notFound, errorHandler } = require('./middleware/errorHandler');
 
 const app = express();
 const PORT = process.env.PORT || 5000;
+const HOST = process.env.HOST || undefined;
 
 // Connect to MongoDB Atlas (handles missing MONGODB_URI gracefully)
 connectDB();
@@ -64,7 +65,7 @@ app.use(notFound);
 app.use(errorHandler);
 
 // Start server
-const server = app.listen(PORT, () => {
+const server = app.listen(PORT, HOST, () => {
   console.log(`[Server] HireMinds backend running on port ${PORT}`);
 });
 

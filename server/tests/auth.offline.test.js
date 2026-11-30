@@ -112,7 +112,7 @@ test('Offline Auth Test Suite', async (t) => {
 
     const app = createTestApp();
     server = http.createServer(app);
-    return new Promise((resolve) => server.listen(0, resolve));
+    return new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   });
 
   t.after(() => {

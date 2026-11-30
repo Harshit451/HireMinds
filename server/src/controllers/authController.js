@@ -1,6 +1,6 @@
 const mongoose = require('mongoose');
 const User = require('../models/User');
-const { READ_TIMEOUT_MS, isDatabaseUnavailable } = require('../config/db');
+const { READ_TIMEOUT_MS, hasUniqueEmailIndex, isDatabaseUnavailable } = require('../config/db');
 const { hashPassword, comparePassword } = require('../utils/password');
 const { generateToken, validateAuthConfig } = require('../utils/jwt');
 
@@ -45,30 +45,6 @@ function serializeUser(user) {
     avatar: user.avatar || '',
     createdAt,
   };
-}
-
-/**
- * Checks whether MongoDB is connected and ready.
- *
- * @returns {boolean} True if readyState is 1 (connected), false otherwise.
- */
-async function hasUniqueEmailIndex() {
-  try {
-    const cursor = User.db.db.runCursorCommand({
-      listIndexes: User.collection.collectionName,
-      includeBuildUUIDs: true,
-      cursor: {},
-      maxTimeMS: READ_TIMEOUT_MS,
-    }, { readPreference: 'primary' });
-    const indexes = await cursor.toArray();
-    // In-progress replicated builds are returned as { spec, buildUUID }.
-    return indexes.some(index => !index.buildUUID && index.unique === true &&
-      index.key && Object.keys(index.key).length === 1 &&
-      [1, -1].includes(index.key.email) && !index.sparse && !index.partialFilterExpression &&
-      (!index.collation || index.collation.locale === 'simple'));
-  } catch {
-    return false;
-  }
 }
 
 function isDBConnected() {
@@ -201,7 +177,7 @@ async function signup(req, res, next) {
   }
 
   // 11. Verify index readiness and check whether email already exists
-  if (!await hasUniqueEmailIndex()) {
+  if (!await hasUniqueEmailIndex(User.db.db, User.collection.collectionName)) {
     return res.status(503).json({
       status: 'error',
       message: 'Database index configuration is unavailable.',
