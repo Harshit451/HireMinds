@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('http');
+const { gzipSync, deflateSync } = require('node:zlib');
 const express = require('express');
 const mongoose = require('mongoose');
 const jwt = require('jsonwebtoken');
@@ -20,7 +21,15 @@ const VALID_OBJECT_ID = '507f1f77bcf86cd799439011';
 function createTestApp() {
   const app = express();
   app.use(express.json());
+  app.use(express.urlencoded({ extended: true }));
   app.get('/api/health', (req, res) => res.json({ status: 'ok' }));
+  app.post('/_test/request', (req, res) => res.json({
+    body: req.body,
+    query: req.query,
+    ip: req.ip,
+    socketIp: req.socket.remoteAddress,
+    ips: req.ips,
+  }));
   app.use('/api/auth', authRoutes);
   app.use(notFound);
   app.use(errorHandler);
@@ -64,7 +73,7 @@ function makeRequest(server, options, body = null) {
     req.on('error', reject);
 
     if (body !== null) {
-      if (typeof body === 'string') {
+      if (typeof body === 'string' || Buffer.isBuffer(body)) {
         req.write(body);
       } else {
         req.write(JSON.stringify(body));
@@ -72,6 +81,17 @@ function makeRequest(server, options, body = null) {
     }
     req.end();
   });
+}
+
+function assertRateLimitHeaders(response, limit, windowSeconds, remaining) {
+  const { headers } = response;
+  assert.equal(headers['ratelimit-limit'], String(limit));
+  assert.equal(headers['ratelimit-remaining'], String(remaining));
+  assert.equal(headers['ratelimit-policy'], `${limit};w=${windowSeconds}`);
+  for (const name of response.status === 429 ? ['ratelimit-reset', 'retry-after'] : ['ratelimit-reset']) {
+    assert.match(headers[name], /^\d+$/);
+    assert.ok(Number(headers[name]) > 0 && Number(headers[name]) <= windowSeconds, `${name} must be within the configured window`);
+  }
 }
 
 test('Offline Auth Test Suite', async (t) => {
@@ -348,6 +368,57 @@ test('Offline Auth Test Suite', async (t) => {
     assert.strictEqual(res.body.user._id, undefined);
   });
 
+  await t.test('Successful recruiter signup returns normalized public data and a signed token', async t => {
+    const email = 'recruiter@example.test';
+    const createdAt = new Date('2026-01-01T00:00:00.000Z');
+    const verifyIndex = t.mock.method(User.db.db, 'runCursorCommand');
+    const lookup = t.mock.method(User, 'findOne', async () => null);
+    const save = t.mock.method(User.prototype, 'save', async function () {
+      assert.equal(verifyIndex.mock.callCount(), 1);
+      this.createdAt = createdAt;
+      this.__v = 0;
+      return this;
+    });
+    const res = await post('signup', {
+      ...registration,
+      name: ' Example Recruiter ',
+      email: ' Recruiter@Example.Test ',
+      role: 'recruiter',
+      company: ' Example Company ',
+    });
+
+    assert.equal(res.status, 201);
+    assert.equal(verifyIndex.mock.callCount(), 1);
+    assert.equal(lookup.mock.callCount(), 1);
+    assert.deepEqual(lookup.mock.calls[0].arguments[0], { email });
+    assert.equal(save.mock.callCount(), 1);
+    const saved = save.mock.calls[0].this;
+    assert.equal(saved.email, email);
+    assert.equal(saved.role, 'recruiter');
+    assert.equal(saved.company, 'Example Company');
+    assert.equal(bcrypt.getRounds(saved.passwordHash), 12);
+    assert.equal(await bcrypt.compare(registration.password, saved.passwordHash), true);
+    assert.deepEqual(Object.keys(res.body).sort(), ['success', 'token', 'user']);
+    assert.equal(res.body.success, true);
+    assert.deepEqual(res.body.user, {
+      id: saved._id.toString(),
+      name: 'Example Recruiter',
+      email,
+      role: 'recruiter',
+      company: 'Example Company',
+      avatar: '',
+      createdAt: createdAt.toISOString(),
+    });
+    const claims = jwt.verify(res.body.token, TEST_SECRET, {
+      algorithms: [ALGORITHM], issuer: ISSUER, audience: AUDIENCE,
+    });
+    assert.equal(claims.sub, saved._id.toString());
+    assert.equal(claims.iss, ISSUER);
+    assert.equal(claims.aud, AUDIENCE);
+    assert.ok(Number.isInteger(claims.iat));
+    assert.equal(claims.exp - claims.iat, 24 * 60 * 60);
+  });
+
   // ============================================
   // SIGNIN TESTS
   // ============================================
@@ -535,6 +606,7 @@ test('Offline Auth Test Suite', async (t) => {
         password: 'password123',
       });
       assert.strictEqual(res.status, 401);
+      assertRateLimitHeaders(res, 10, 900, 9 - i);
     }
 
     // 11th request must receive HTTP 429
@@ -545,7 +617,14 @@ test('Offline Auth Test Suite', async (t) => {
 
     assert.strictEqual(blockedRes.status, 429);
     assert.match(blockedRes.body.message, /Too many signin attempts/);
-    assert.equal((await post('signup', {})).status, 400);
+    assert.deepEqual(blockedRes.body, {
+      status: 'error',
+      message: 'Too many signin attempts from this IP address. Please try again after 15 minutes.',
+    });
+    assertRateLimitHeaders(blockedRes, 10, 900, 0);
+    const signupRes = await post('signup', {});
+    assert.equal(signupRes.status, 400);
+    assertRateLimitHeaders(signupRes, 5, 3600, 4);
   });
 
   await t.test('21. Signup rate limiter blocks requests exceeding configured limit (HTTP 429)', async () => {
@@ -560,6 +639,7 @@ test('Offline Auth Test Suite', async (t) => {
         role: 'seeker',
       });
       assert.strictEqual(res.status, 409);
+      assertRateLimitHeaders(res, 5, 3600, 4 - i);
     }
 
     // 6th request must receive HTTP 429
@@ -572,7 +652,30 @@ test('Offline Auth Test Suite', async (t) => {
 
     assert.strictEqual(blockedRes.status, 429);
     assert.match(blockedRes.body.message, /Too many accounts created/);
-    assert.equal((await post('signin', {})).status, 400);
+    assert.deepEqual(blockedRes.body, {
+      status: 'error',
+      message: 'Too many accounts created from this IP address. Please try again after an hour.',
+    });
+    assertRateLimitHeaders(blockedRes, 5, 3600, 0);
+    const signinRes = await post('signin', {});
+    assert.equal(signinRes.status, 400);
+    assertRateLimitHeaders(signinRes, 10, 900, 9);
+  });
+
+  await t.test('Untrusted forwarded address leaves the socket IP and rate-limit identity intact', async () => {
+    const headers = { 'X-Forwarded-For': '192.0.2.20' };
+    const probe = await makeRequest(server, { method: 'POST', path: '/_test/request', headers }, {});
+    assert.equal(probe.status, 200);
+    assert.match(probe.body.socketIp, /^(?:::ffff:)?127\.0\.0\.1$/i);
+    assert.equal(probe.body.ip, probe.body.socketIp);
+    assert.deepEqual(probe.body.ips, []);
+
+    const first = await post('signup', {});
+    assert.equal(first.status, 400);
+    assertRateLimitHeaders(first, 5, 3600, 4);
+    const forwarded = await makeRequest(server, { method: 'POST', path: '/api/auth/signup', headers }, {});
+    assert.equal(forwarded.status, 400);
+    assertRateLimitHeaders(forwarded, 5, 3600, 3);
   });
 
   async function assertSignupStopsAtIndexCheck(t) {
@@ -714,8 +817,39 @@ test('Offline Auth Test Suite', async (t) => {
   }
 
   await t.test('Oversized JSON receives 413', async () => {
-    assert.equal((await post('signin', { data: 'a'.repeat(110000) })).status, 413);
+    const res = await post('signin', { data: 'synthetic-private-marker' + 'a'.repeat(110000) });
+    assert.equal(res.status, 413);
+    assert.match(res.headers['content-type'], /^application\/json\b/);
+    assert.deepEqual(res.body, {
+      status: 'error',
+      message: 'Request payload exceeds allowable size limit.',
+    });
+    assert.doesNotMatch(JSON.stringify(res.body), /synthetic-private-marker|stack|entity\.too\.large/);
   });
+
+  await t.test('Express decodes nested extended form fields and nested query parameters', async () => {
+    const res = await makeRequest(server, {
+      method: 'POST',
+      path: '/_test/request?filter%5Brole%5D=recruiter',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    }, new URLSearchParams({ 'profile[name]': 'Example' }).toString());
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.body, { profile: { name: 'Example' } });
+    assert.deepEqual(res.body.query, { filter: { role: 'recruiter' } });
+  });
+
+  for (const [encoding, compress] of [['gzip', gzipSync], ['deflate', deflateSync]]) {
+    await t.test(`Express decodes ${encoding}-compressed JSON`, async () => {
+      const payload = { profile: { name: 'Example' } };
+      const res = await makeRequest(server, {
+        method: 'POST',
+        path: '/_test/request',
+        headers: { 'Content-Encoding': encoding },
+      }, compress(JSON.stringify(payload)));
+      assert.equal(res.status, 200);
+      assert.deepEqual(res.body.body, payload);
+    });
+  }
 
   await t.test('22. Health endpoint remains operational and unaffected by rate limiting', async () => {
     const res = await makeRequest(server, { method: 'GET', path: '/api/health' });
